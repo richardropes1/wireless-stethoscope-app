@@ -106,8 +106,13 @@ out on the bridge's Wi-Fi WebSocket as JSON (`{"obd":{...}}` /
 ## Flashing the bridge
 
 First flash (or any update): open `firmware/bridge/bridge.ino` in the
-Arduino IDE, board **ESP32 Dev Module**, ESP32 board package **2.x or
-3.x**, then Upload with the board plugged in over USB. Extra libraries
+Arduino IDE, board **ESP32 Dev Module**, ESP32 board package **2.x, 3.x
+or 4.x**, then Upload with the board plugged in over USB. The OBD code
+handles the BluetoothSerial API change in core 4.0 as well as the older
+API in 2.x/3.x, so any of those cores compiles it. **Partition scheme:
+pick Tools > Partition Scheme > "Huge APP (3MB No OTA/1MB SPIFFS)"** —
+the firmware is ~1.7 MB (Wi-Fi + Bluetooth + web server + embedded web
+UI) and does not fit the default 1.25 MB app partition. Extra libraries
 (Library Manager): **ESPAsyncWebServer** and **AsyncTCP** (both by
 me-no-dev — match the major version to your ESP32 core: core 3.x →
 3.x libraries, core 2.x → 1.2.x / 1.1.x). `BluetoothSerial` is part of
