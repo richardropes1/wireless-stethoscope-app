@@ -83,6 +83,14 @@ def pump(app, seconds):
 
 
 def main():
+    # Snapshot the app's real config.json; the tile tests change it and
+    # we restore it at the end so the repo tree is left as found.
+    config_path = os.path.join(APP_DIR, "config.json")
+    config_before = None
+    if os.path.exists(config_path):
+        with open(config_path, "rb") as fh:
+            config_before = fh.read()
+
     sim = subprocess.Popen(
         [sys.executable, os.path.join(REPO, "tools", "simulate_bridge.py"),
          "--pty"],
@@ -95,10 +103,11 @@ def main():
         print(f"simulator pty: {pty_path}")
 
         qt_app = QApplication(sys.argv)
+        qt_app.setStyleSheet(appmod.APP_STYLESHEET)
         win = appmod.MainWindow()
         win.show()
         pump(qt_app, 1.0)
-        assert win.windowTitle() == "Wireless Stethoscope"
+        assert win.windowTitle() == "Wireless Stethoscope — Revolution Remaps"
         assert len(win.panels) == 4
         assert "Not connected" in win.status_bridge.text()
         print("ok: app starts with no bridge attached")
@@ -115,6 +124,87 @@ def main():
             assert 50 <= pps <= 100, (pod, pps)
             assert ch.dropouts == 0, (pod, ch.dropouts)
         print("ok: packets flowing on all 4 pods (~80 pkt/s, no dropouts)")
+
+        # OBD: the simulator emits #OBD lines every second. Values must
+        # reach the app's OBD state and the status pill must show the
+        # dongle as connected (fresh data counts — the app connected
+        # after the bridge's one-off CONNECTED line).
+        assert win.obd_state.values.get("rpm", 0) > 1000, win.obd_state.values
+        assert win.obd_state.values.get("coolant", 0) == 92
+        assert win.obd_state.connected(time.time())
+        assert "connected" in win.obd_pill.text().lower(), win.obd_pill.text()
+        print(f"ok: OBD values flowing: {win.obd_state.values}")
+
+        # Tiles: default dashboard is the 4 pod tiles.
+        assert len(win.tiles) == 4 and len(win.panels) == 4
+        assert len(win.obd_tiles) == 0
+        rpm_tile = win.add_tile("obd", "rpm")
+        assert rpm_tile is not None and len(win.tiles) == 5
+        assert win.add_tile("obd", "rpm") is None  # duplicate refused
+        spd_tile = win.add_tile("obd", "speed")
+        assert spd_tile is not None and len(win.tiles) == 6
+        assert win.add_tile("obd", "coolant") is None  # 7th refused (max 6)
+        pump(qt_app, 1.5)
+        assert win.obd_tiles["rpm"].value.text() != "—", \
+            win.obd_tiles["rpm"].value.text()
+        assert "," in win.obd_tiles["rpm"].value.text()  # "2,400" style
+        assert win.obd_tiles["speed"].value.text() != "—"
+        assert win.obd_tiles["speed"].unit.text() == "mph"
+        print("ok: OBD tiles added, showing live values (rpm + mph)")
+
+        # Expand one tile to fill the dashboard, then restore.
+        win.toggle_expand(rpm_tile)
+        assert win._expanded is rpm_tile and rpm_tile.expanded
+        assert rpm_tile.expand_btn.text() == "Restore"
+        assert win.dashboard_grid.count() == 1
+        win.toggle_expand(rpm_tile)
+        assert win._expanded is None and not rpm_tile.expanded
+        assert win.dashboard_grid.count() == 6
+        print("ok: tile expand / restore")
+
+        # Close a tile, then a new one fits again.
+        win.remove_tile(spd_tile)
+        assert len(win.tiles) == 5 and "speed" not in win.obd_tiles
+        assert win.add_tile("obd", "coolant") is not None
+        assert len(win.tiles) == 6
+        print("ok: tile close frees a slot")
+
+        # A single tile alone works too.
+        for tile in list(win.tiles):
+            win.remove_tile(tile)
+        assert len(win.tiles) == 0
+        assert win.empty_note.isVisible()
+        only = win.add_tile("pod", 1)
+        assert only is not None and len(win.tiles) == 1
+        assert win.dashboard_grid.count() == 1
+        print("ok: single-tile dashboard works")
+
+        # Layout persists: save, check config.json, reopen fresh.
+        win.add_tile("obd", "rpm")
+        win._save_config()
+        import json
+        with open(os.path.join(APP_DIR, "config.json")) as fh:
+            saved = json.load(fh)["tiles"]
+        assert saved == [{"type": "pod", "key": 1},
+                         {"type": "obd", "key": "rpm"}], saved
+        win2 = appmod.MainWindow()
+        assert len(win2.tiles) == 2
+        assert [t.kind for t in win2.tiles] == ["pod", "obd"]
+        assert win2.panels[1].label_edit.text() == \
+            win.panels[1].label_edit.text()
+        win2.close()
+        pump(qt_app, 0.3)
+        print("ok: tile layout persists across restarts")
+
+        # Put the dashboard back to the 4 pods for the remaining checks.
+        win.remove_tile(win.obd_tiles["rpm"])
+        for pod in (2, 3, 4):
+            win.add_tile("pod", pod)
+        assert len(win.tiles) == 4 and len(win.panels) == 4
+        # Re-add the OBD tiles for the recording check below.
+        win.add_tile("obd", "rpm")
+        win.add_tile("obd", "speed")
+        pump(qt_app, 1.0)
 
         # Spectra + waveform have live data.
         for pod, panel in win.panels.items():
@@ -179,7 +269,26 @@ def main():
             events_txt = fh.read()
         assert "Recording started" in events_txt
         assert "(rec +" in events_txt, events_txt
+        # Peak events quote the OBD values at that moment.
+        obd_events = [line for line in events_txt.splitlines()
+                      if "peak" in line and "rpm" in line and "mph" in line]
+        assert obd_events, events_txt
+        print(f"ok: peak events carry OBD values: {obd_events[0]}")
+        # OBD CSV alongside the WAVs, on the same clock.
+        csv_path = os.path.join(session, "obd.csv")
+        assert os.path.isfile(csv_path), os.listdir(session)
+        with open(csv_path) as fh:
+            rows = fh.read().strip().splitlines()
+        assert rows[0].startswith("wall_time,elapsed_s,rpm,speed_kmh"), rows[0]
+        assert len(rows) >= 2, rows
+        assert rows[1].split(",")[2].replace(".", "").isdigit(), rows[1]
+        print(f"ok: recording wrote obd.csv ({len(rows) - 1} rows)")
         print(f"ok: recording wrote 4 WAVs + events.txt in {session}")
+
+        # Screenshot of the branded dashboard for a visual check.
+        shot = os.path.join("/tmp", "dashboard.png")
+        win.grab().save(shot)
+        print(f"dashboard screenshot: {shot}")
 
         win.close()
         pump(qt_app, 0.5)
@@ -191,6 +300,14 @@ def main():
             sim.wait(timeout=5)
         except subprocess.TimeoutExpired:
             sim.kill()
+        if config_before is None:
+            try:
+                os.remove(config_path)
+            except OSError:
+                pass
+        else:
+            with open(config_path, "wb") as fh:
+                fh.write(config_before)
 
 
 if __name__ == "__main__":
