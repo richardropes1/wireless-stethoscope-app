@@ -52,6 +52,12 @@ too. The layout is saved automatically and restored next time.
 - **Expand** — any tile's **Expand** button fills the dashboard with
   just that panel (e.g. just Pod 1 and engine rpm side by side);
   **Restore** goes back to the full grid.
+- **Scrolling** — on a smaller laptop screen (e.g. 1366x768) the
+  dashboard scrolls: the header and controls bar stay fixed at the
+  top, and the mouse wheel or the scrollbar on the right reaches the
+  waveform and peak-event list at the bottom. Each tile has a coloured
+  top edge in its channel/gauge colour, and the waveform trace follows
+  the selected channel's colour.
 
 ## Using it
 
@@ -60,7 +66,7 @@ too. The layout is saved automatically and restored next time.
   under each spectrum.
 - **Waveform** — the selected channel, scrolling, last 10 seconds,
   time along the bottom (0 = now). Peaks above the threshold slider
-  are marked with a vertical line and logged in the peak-event list
+  are marked with a vertical red line and logged in the peak-event list
   with the wall-clock time and peak level.
 - **Peak events** — e.g. `21:14:32 — CH2 (Alternator) peak 87% @ 2,400 rpm, 92°C, 62 mph`.
   The OBD values at that moment are quoted on every event. While
