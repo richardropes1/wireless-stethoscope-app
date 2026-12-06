@@ -92,12 +92,52 @@ class PodThread(threading.Thread):
                 next_time = time.monotonic()
 
 
+def obd_lines(t: float):
+    """Realistic OBD values, slowly varying, as the bridge firmware sends them."""
+    rpm = int(2400 + 400 * math.sin(t / 3.0))
+    spd = int(62 + 8 * math.sin(t / 5.0))
+    clt = 92
+    iat = 21
+    tps = int(34 + 6 * math.sin(t / 2.0))
+    load = int(45 + 5 * math.sin(t / 4.0))
+    fp = 380
+    map_ = 98
+    maf = 12.3 + 0.4 * math.sin(t / 3.0)
+    return (f"#OBD RPM={rpm} SPD={spd} CLT={clt} IAT={iat} TPS={tps} "
+            f"LOAD={load} FP={fp} MAP={map_} MAF={maf:.1f}\r\n")
+
+
+class ObdThread(threading.Thread):
+    """Emits #OBDSTAT / #OBD lines the way the bridge firmware does."""
+
+    def __init__(self, write_fn, stop_event):
+        super().__init__(daemon=True)
+        self.write_fn = write_fn
+        self.stop_event = stop_event
+
+    def run(self):
+        time.sleep(0.5)
+        try:
+            self.write_fn(b"#OBDSTAT CONNECTED\r\n")
+        except OSError:
+            return
+        t0 = time.monotonic()
+        while not self.stop_event.is_set():
+            try:
+                self.write_fn(obd_lines(time.monotonic() - t0).encode())
+            except OSError:
+                break
+            time.sleep(1.0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", help="real serial port to write to")
     ap.add_argument("--pty", action="store_true",
                     help="create a virtual serial port pair")
     ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--no-obd", action="store_true",
+                    help="do not emit OBD lines (test the no-dongle path)")
     args = ap.parse_args()
 
     if args.pty:
@@ -113,17 +153,24 @@ def main():
     else:
         ap.error("give --pty or --port")
 
+    write_lock = threading.Lock()
+
     def write_fn(data: bytes):
-        if args.pty:
-            os.write(fd, data)
-        else:
-            fd.write(data)
+        with write_lock:
+            if args.pty:
+                os.write(fd, data)
+            else:
+                fd.write(data)
 
     write_fn(b"BRIDGE READY\r\n")
     stop_event = threading.Event()
     pods = [PodThread(p, write_fn, stop_event) for p in range(1, 5)]
     for p in pods:
         p.start()
+    obd = None
+    if not args.no_obd:
+        obd = ObdThread(write_fn, stop_event)
+        obd.start()
     print("Simulating 4 pods. Ctrl+C to stop.", flush=True)
     burst_pod = 0
     try:
@@ -138,6 +185,8 @@ def main():
         stop_event.set()
         for p in pods:
             p.join(timeout=1)
+        if obd is not None:
+            obd.join(timeout=1)
         if args.pty:
             os.close(fd)
         else:
