@@ -25,7 +25,7 @@ APP_DIR = os.path.join(REPO, "app")
 FAKE_DIR = os.path.join(HERE, "fake_pyaudio")
 os.makedirs(FAKE_DIR, exist_ok=True)
 with open(os.path.join(FAKE_DIR, "pyaudio.py"), "w") as fh:
-    fh.write(''
+    fh.write('''
 paInt16 = 8
 paContinue = 0
 
@@ -62,7 +62,7 @@ class _FakeStream:
         out, _flag = self.callback(None, frames, None, None)
         self.drained.append(out)
         return out
-'')
+''')
 
 sys.path.insert(0, FAKE_DIR)
 sys.path.insert(0, APP_DIR)
