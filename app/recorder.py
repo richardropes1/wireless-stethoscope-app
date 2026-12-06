@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""WAV recording for the Wireless Stethoscope app.
+"""WAV + OBD recording for the Wireless Stethoscope app.
 
 Records every channel to its own WAV file in a timestamped session
-folder, plus an events.txt log. Pure Python + numpy + wave — no Qt.
+folder, plus an events.txt log and — when the bridge is talking to the
+car's ELM327 dongle — a timestamped OBD log (obd.csv) on the same
+clock, so a peak event can be matched to revs, speed and temps.
+
+Pure Python + numpy + wave — no Qt.
 """
 
+import csv
 import os
 import time
 import wave
@@ -13,6 +18,19 @@ from datetime import datetime
 import numpy as np
 
 from protocol import SAMPLE_RATE
+
+# OBD CSV columns, in order. Values are the raw ELM327 units
+# (km/h, deg C, %, kPa, g/s); see protocol.OBD_KEYS.
+OBD_CSV_COLUMNS = [
+    "wall_time", "elapsed_s", "rpm", "speed_kmh", "coolant_c",
+    "intake_c", "throttle_pct", "load_pct", "fuel_pressure_kpa",
+    "manifold_kpa", "maf_gps",
+]
+OBD_CSV_KEYS = [
+    "rpm", "speed", "coolant", "intake", "throttle", "load",
+    "fuel_pressure", "manifold_pressure", "maf",
+]
+
 
 # --------------------------------------------------------------- recording
 class Recorder:
@@ -26,6 +44,10 @@ class Recorder:
         self.start_label = ""    # wall clock, HH:MM:SS
         self.session_dir = ""
         self.event_path = ""
+        self.obd_path = ""
+        self._obd_rows = 0
+        self._obd_file = None
+        self._obd_writer = None
 
     def start(self, labels: dict) -> str:
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -46,6 +68,12 @@ class Recorder:
         self.event_path = os.path.join(self.session_dir, "events.txt")
         with open(self.event_path, "w", encoding="utf-8") as fh:
             fh.write(f"Recording started {self.start_label} — {self.session_dir}\n")
+        self.obd_path = os.path.join(self.session_dir, "obd.csv")
+        self._obd_file = open(self.obd_path, "w", encoding="utf-8",
+                              newline="")
+        self._obd_writer = csv.writer(self._obd_file)
+        self._obd_writer.writerow(OBD_CSV_COLUMNS)
+        self._obd_rows = 0
         self.active = True
         return self.session_dir
 
@@ -55,6 +83,17 @@ class Recorder:
         arr = ((np.frombuffer(payload8, dtype=np.uint8).astype(np.int16)
                 - 128) * 256).astype("<i2")
         self.files[pod][0].writeframes(arr.tobytes())
+
+    def write_obd(self, values: dict, when: float):
+        """Append one OBD poll round to obd.csv (same clock as the WAVs)."""
+        if not self.active or self._obd_writer is None:
+            return
+        row = [datetime.fromtimestamp(when).strftime("%H:%M:%S"),
+               f"{when - self.start_time:.2f}"]
+        for key in OBD_CSV_KEYS:
+            row.append("" if key not in values else values[key])
+        self._obd_writer.writerow(row)
+        self._obd_rows += 1
 
     def log_event(self, text: str):
         if self.active and self.event_path:
@@ -77,6 +116,17 @@ class Recorder:
             except OSError:
                 pass
         self.files = {}
+        if self._obd_file is not None:
+            try:
+                self._obd_file.close()
+            except Exception:
+                pass
+            # Drop the CSV if no OBD data ever arrived (header only).
+            if self._obd_rows == 0:
+                try:
+                    os.remove(self.obd_path)
+                except OSError:
+                    pass
+            self._obd_file = None
+            self._obd_writer = None
         self.active = False
-
-
