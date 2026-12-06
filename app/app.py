@@ -3,18 +3,30 @@
 Wireless Stethoscope — Windows 11 laptop app.
 
 Listens to four wireless piezo pods (ESP32, ESP-NOW broadcast) via a USB
-bridge (ESP32-WROOM-32U) plugged into the laptop. Shows a live spectrum and
-level meter per channel, a scrolling waveform for the selected channel with
-automatic peak marking, and records all channels to WAV.
+bridge (ESP32-WROOM-32U) plugged into the laptop, and to the car's OBD-II
+data through the bridge's Bluetooth link to an ELM327 dongle (Vgate iCar2).
+
+The dashboard is a flexible tile grid: pod audio channels (live spectrum
++ level meter, click to listen) and OBD gauges (RPM, speed, temps,
+pressures...). Add, close or expand tiles — up to 6 at once, or just one.
+A scrolling waveform for the selected channel with automatic peak
+marking, and recording of all channels to WAV plus a timestamped OBD
+log (obd.csv) on the same clock, so a noise can be matched to revs,
+speed and temps.
 
 Bridge serial protocol (921600 baud, 8-N-1):
-    0xAA 0x55 | podId (1-4) | seq (0-255, wraps) | 200 x 8-bit audio samples
+    0xAA 0x55 | podId (1-4) | seq (0-255, wraps) | 200 x 8-bit samples
     Samples are unsigned, centred at 128, sampled at 16 kHz.
+    Between frames the bridge also sends text lines:
+      #OBD RPM=2400 SPD=62 CLT=92 IAT=21 TPS=34 LOAD=45 FP=380 MAP=98 MAF=12.3
+      #OBDSTAT CONNECTED | SEARCHING | NO_DONGLE | ERROR
 
+Branding: Revolution Remaps (logo embedded in logo_b64.py).
 Run from source:  python app.py
 Build (Windows):  pyinstaller --onefile --windowed --name WirelessStethoscope app.py
 """
 
+import base64
 import json
 import os
 import sys
@@ -27,19 +39,30 @@ from datetime import datetime
 import numpy as np
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt6.QtGui import QPixmap, QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QComboBox, QSlider, QLineEdit, QListWidget, QStatusBar,
-    QFrame, QProgressBar, QMessageBox,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QLabel, QPushButton, QComboBox, QSlider, QLineEdit,
+    QListWidget, QStatusBar, QFrame, QProgressBar, QMessageBox, QMenu,
 )
 
 import pyqtgraph as pg
 
 from protocol import (
     SAMPLE_RATE, WAVE_SECONDS, FFT_SIZE, CHANNEL_COLORS, DEFAULT_LABELS,
-    FrameParser, ChannelState,
+    FrameParser, ChannelState, ObdState, parse_obd_line,
+    parse_obd_status,
 )
 from recorder import Recorder
+
+try:
+    from logo_b64 import LOGO_B64, BRAND_BLUE, BRAND_RED
+    HAVE_LOGO = True
+except ImportError:  # pragma: no cover - logo module is bundled
+    LOGO_B64 = ""
+    BRAND_BLUE = "#0562bb"
+    BRAND_RED = "#e11e1a"
+    HAVE_LOGO = False
 
 try:
     import serial
@@ -67,6 +90,59 @@ FFT_SIZE = 1024              # samples per spectrum window (64 ms)
 CHANNEL_COLORS = {1: "#4cc2ff", 2: "#ffb020", 3: "#3ddc84", 4: "#ff6b81"}
 DEFAULT_LABELS = {1: "Pod 1", 2: "Pod 2", 3: "Pod 3", 4: "Pod 4"}
 APP_NAME = "Wireless Stethoscope"
+MAX_TILES = 6                # dashboard holds at most six tiles at once
+KMH_TO_MPH = 0.621371
+
+# Global dark theme (Revolution Remaps branding). Applied in main();
+# the GUI test applies the same constant so its screenshot is faithful.
+APP_STYLESHEET = f"""
+    QWidget {{ background: #14161a; color: #e8eaed;
+              font-family: "Segoe UI", sans-serif; font-size: 13px; }}
+    QFrame#tile, QFrame#waveBox, QFrame#eventsBox {{
+        border: 1px solid #2c313a; border-radius: 8px;
+        background: #1d2127; }}
+    QPushButton {{ background: #2a2f38; border: 1px solid #3a4048;
+                  border-radius: 6px; padding: 6px 12px; }}
+    QPushButton:hover {{ background: #343a45; }}
+    QPushButton#primaryBtn {{ background: {BRAND_BLUE};
+                  border-color: {BRAND_BLUE}; color: #ffffff;
+                  font-weight: bold; }}
+    QPushButton#primaryBtn:hover {{ background: #1a73e8; }}
+    QPushButton#recordBtn:checked {{ background: {BRAND_RED};
+                  border-color: {BRAND_RED}; color: #ffffff; }}
+    QPushButton#tileBtn {{ padding: 2px 8px; font-size: 12px; }}
+    QPushButton:disabled {{ color: #6a7078; }}
+    QComboBox, QLineEdit {{ background: #12141a; border: 1px solid #3a4048;
+                           border-radius: 6px; padding: 4px 8px; }}
+    QLineEdit#channelLabel {{ font-weight: bold; }}
+    QListWidget {{ background: #12141a; border: 1px solid #2c313a;
+                  border-radius: 6px; }}
+    QStatusBar {{ color: #9aa3ad; }}
+    QSlider::groove:horizontal {{ background: #2c313a; height: 6px;
+                                 border-radius: 3px; }}
+    QSlider::handle:horizontal {{ background: {BRAND_BLUE}; width: 14px;
+                                 border-radius: 7px; margin: -4px 0; }}
+"""
+
+# OBD gauge definitions: key -> (title, unit, format, colour, is_speed)
+OBD_DEFS = {
+    "rpm": ("Engine speed", "rpm", "{:,.0f}", "#4cc2ff", False),
+    "speed": ("Vehicle speed", "mph", "{:.0f}", "#ffb020", True),
+    "coolant": ("Coolant temp", "°C", "{:.0f}", "#3ddc84", False),
+    "intake": ("Intake air temp", "°C", "{:.0f}", "#ff6b81", False),
+    "throttle": ("Throttle", "%", "{:.0f}", "#c792ea", False),
+    "load": ("Engine load", "%", "{:.0f}", "#4cc2ff", False),
+    "fuel_pressure": ("Fuel pressure", "kPa", "{:.0f}", "#ffb020", False),
+    "manifold_pressure": ("Manifold pressure", "kPa", "{:.0f}",
+                           "#3ddc84", False),
+    "maf": ("Air flow (MAF)", "g/s", "{:.1f}", "#ff6b81", False),
+}
+DEFAULT_TILES = [
+    {"type": "pod", "key": 1},
+    {"type": "pod", "key": 2},
+    {"type": "pod", "key": 3},
+    {"type": "pod", "key": 4},
+]
 
 
 def app_dir() -> str:
@@ -78,6 +154,19 @@ def app_dir() -> str:
 
 def config_path() -> str:
     return os.path.join(app_dir(), "config.json")
+
+
+def load_logo_pixmap():
+    """The Revolution Remaps logo as a QPixmap, or None if unavailable."""
+    if not HAVE_LOGO:
+        return None
+    try:
+        pix = QPixmap()
+        if pix.loadFromData(base64.b64decode(LOGO_B64), "JPG"):
+            return pix
+    except Exception:
+        pass
+    return None
 
 
 # ------------------------------------------------------------------- audio
@@ -156,6 +245,8 @@ class SerialWorker(QThread):
     """Reads the bridge in the background and emits parsed packets."""
 
     packet = pyqtSignal(int, int, bytes)   # pod, seq, payload
+    obd = pyqtSignal(dict, float)          # OBD values, wall time
+    obd_status = pyqtSignal(str)           # CONNECTED | SEARCHING | ...
     status = pyqtSignal(str)
     disconnected = pyqtSignal()
 
@@ -182,6 +273,14 @@ class SerialWorker(QThread):
             if data:
                 for pod, seq, payload in self.parser.feed(data):
                     self.packet.emit(pod, seq, payload)
+                for line in self.parser.take_lines():
+                    values = parse_obd_line(line)
+                    if values is not None:
+                        self.obd.emit(values, time.time())
+                        continue
+                    status = parse_obd_status(line)
+                    if status is not None:
+                        self.obd_status.emit(status)
         try:
             ser.close()
         except Exception:
@@ -238,41 +337,89 @@ class DetectWorker(QThread):
         self.finished.emit()
 
 
-# ------------------------------------------------------------ channel panel
-class ChannelPanel(QFrame):
+# -------------------------------------------------------------------- tiles
+class Tile(QFrame):
+    """One dashboard tile: header (title, expand, close) + body.
+
+    Kind is "pod" (key = pod id 1-4) or "obd" (key = OBD gauge key).
+    """
+
+    close_requested = pyqtSignal(object)   # self
+    expand_requested = pyqtSignal(object)  # self
+
+    def __init__(self, kind: str, key, accent: str, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.key = key
+        self.accent = accent
+        self.expanded = False
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("tile")
+
+        self.layout = QVBoxLayout(self)
+        self.layout.setContentsMargins(10, 8, 10, 8)
+        self.layout.setSpacing(6)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        dot = QLabel("●")
+        dot.setStyleSheet(f"color: {accent}; font-size: 13px;")
+        head.addWidget(dot)
+        self.title_widget = None
+        self.head_layout = head
+        head.addStretch(1)
+        self.expand_btn = QPushButton("Expand")
+        self.expand_btn.setObjectName("tileBtn")
+        self.expand_btn.setToolTip("Fill the dashboard with this panel")
+        self.expand_btn.clicked.connect(
+            lambda: self.expand_requested.emit(self))
+        head.addWidget(self.expand_btn)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("tileBtn")
+        self.close_btn.setToolTip("Close this panel")
+        self.close_btn.clicked.connect(
+            lambda: self.close_requested.emit(self))
+        head.addWidget(self.close_btn)
+        self.layout.addLayout(head)
+
+    def set_title_widget(self, widget):
+        """Put the title widget (label edit / label) at the head's left."""
+        self.title_widget = widget
+        self.head_layout.insertWidget(1, widget, 1)
+
+    def set_expanded(self, on: bool):
+        self.expanded = on
+        self.expand_btn.setText("Restore" if on else "Expand")
+        self.expand_btn.setToolTip(
+            "Back to the full dashboard" if on
+            else "Fill the dashboard with this panel")
+        self.setStyleSheet(
+            "#tile { border: 2px solid %s; border-radius: 8px; "
+            "background: #1d2127; }" % (self.accent if on else "#2c313a"))
+
+
+class PodTile(Tile):
     """One pod: editable label, level meter, live spectrum, live stats.
 
-    Clicking anywhere on the panel selects that channel for listening
+    Clicking anywhere on the tile selects that channel for listening
     and for the big waveform display.
     """
 
     selected = pyqtSignal(int)      # pod id
     label_changed = pyqtSignal(int, str)
 
-    def __init__(self, pod_id: int, color: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, pod_id: int, color: str, label: str, parent=None):
+        super().__init__("pod", pod_id, color, parent)
         self.pod_id = pod_id
-        self.color = color
-        self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setObjectName("channelPanel")
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
-
-        head = QHBoxLayout()
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {color}; font-size: 14px;")
-        head.addWidget(dot)
-        self.label_edit = QLineEdit(DEFAULT_LABELS[pod_id])
+        self.label_edit = QLineEdit(label)
         self.label_edit.setObjectName("channelLabel")
         self.label_edit.setToolTip("Channel label — saved automatically")
         self.label_edit.textChanged.connect(self._on_label_changed)
-        head.addWidget(self.label_edit, 1)
-        self.tag = QLabel(f"CH{pod_id}")
-        self.tag.setStyleSheet("color: #9aa3ad; font-weight: bold;")
-        head.addWidget(self.tag)
-        layout.addLayout(head)
+        self.set_title_widget(self.label_edit)
+        tag = QLabel(f"CH{pod_id}")
+        tag.setStyleSheet("color: #9aa3ad; font-weight: bold;")
+        self.head_layout.insertWidget(2, tag)
 
         self.level = QProgressBar()
         self.level.setRange(0, 100)
@@ -283,7 +430,7 @@ class ChannelPanel(QFrame):
             f"QProgressBar {{ background: #12141a; border: 1px solid #2c313a; "
             f"border-radius: 5px; }} "
             f"QProgressBar::chunk {{ background: {color}; border-radius: 5px; }}")
-        layout.addWidget(self.level)
+        self.layout.addWidget(self.level)
 
         self.spectrum = pg.PlotWidget()
         self.spectrum.setBackground("#12141a")
@@ -296,15 +443,15 @@ class ChannelPanel(QFrame):
         self.spectrum.hideButtons()
         self.curve = self.spectrum.plot(
             pen=pg.mkPen(color, width=1.5))
-        layout.addWidget(self.spectrum, 1)
+        self.layout.addWidget(self.spectrum, 1)
 
         self.stats = QLabel("No signal yet")
         self.stats.setStyleSheet("color: #9aa3ad;")
-        layout.addWidget(self.stats)
+        self.layout.addWidget(self.stats)
 
         self.peak_freq = QLabel("Peak: —")
         self.peak_freq.setStyleSheet("color: #9aa3ad;")
-        layout.addWidget(self.peak_freq)
+        self.layout.addWidget(self.peak_freq)
 
     def _on_label_changed(self, text: str):
         self.label_changed.emit(self.pod_id, text)
@@ -320,11 +467,11 @@ class ChannelPanel(QFrame):
     def set_selected(self, selected: bool):
         if selected:
             self.setStyleSheet(
-                "#channelPanel { border: 2px solid #f5a524; border-radius: 8px; "
-                "background: #1d2127; }")
+                "#tile { border: 2px solid %s; border-radius: 8px; "
+                "background: #1d2127; }" % BRAND_BLUE)
         else:
             self.setStyleSheet(
-                "#channelPanel { border: 1px solid #2c313a; border-radius: 8px; "
+                "#tile { border: 1px solid #2c313a; border-radius: 8px; "
                 "background: #1d2127; }")
 
     def update_spectrum(self, freqs: np.ndarray, mag_db: np.ndarray,
@@ -334,6 +481,54 @@ class ChannelPanel(QFrame):
             self.peak_freq.setText(f"Peak: {peak_hz:,.0f} Hz")
         else:
             self.peak_freq.setText("Peak: —")
+
+
+class ObdTile(Tile):
+    """One OBD gauge: big live value + unit, e.g. 2,400 rpm."""
+
+    def __init__(self, key: str, parent=None):
+        title, _unit, _fmt, color, _speed = OBD_DEFS[key]
+        super().__init__("obd", key, color, parent)
+        self.obd_key = key
+        self._title, self._unit, self._fmt, _, self._is_speed = \
+            OBD_DEFS[key]
+
+        name = QLabel(self._title)
+        name.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.set_title_widget(name)
+
+        row = QHBoxLayout()
+        self.value = QLabel("—")
+        self.value.setStyleSheet(
+            f"font-size: 30px; font-weight: bold; color: {color};")
+        row.addWidget(self.value)
+        self.unit = QLabel(self._unit)
+        self.unit.setStyleSheet("color: #9aa3ad; font-size: 15px;")
+        row.addWidget(self.unit)
+        row.addStretch(1)
+        self.layout.addLayout(row)
+        self.note = QLabel("No OBD data yet")
+        self.note.setStyleSheet("color: #9aa3ad;")
+        self.layout.addWidget(self.note)
+        self.layout.addStretch(1)
+
+    def set_reading(self, value, fresh: bool, age_s: float):
+        """Show a reading (already in display units) or the no-data state."""
+        if value is None:
+            self.value.setText("—")
+            self.value.setStyleSheet(
+                "font-size: 30px; font-weight: bold; color: #6a7078;")
+            self.note.setText("No OBD data yet")
+            return
+        self.value.setText(self._fmt.format(value))
+        if fresh:
+            self.value.setStyleSheet(
+                f"font-size: 30px; font-weight: bold; color: {self.accent};")
+            self.note.setText("Live")
+        else:
+            self.value.setStyleSheet(
+                "font-size: 30px; font-weight: bold; color: #6a7078;")
+            self.note.setText(f"Stale — last update {age_s:.0f}s ago")
 
 
 # ------------------------------------------------------------ waveform view
@@ -400,15 +595,21 @@ class WaveformPanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(APP_NAME + " — Revolution Remaps")
         self.resize(1280, 860)
+        logo = load_logo_pixmap()
+        if logo is not None:
+            self.setWindowIcon(QIcon(logo))
 
         self.config = self._load_config()
         self.channels = {pod: ChannelState(pod) for pod in range(1, 5)}
         for pod, ch in self.channels.items():
             ch.label = self.config.get("labels", {}).get(str(pod),
                                                         DEFAULT_LABELS[pod])
-        self.selected = 1
+        self.obd_state = ObdState()
+        self.selected = int(self.config.get("selected", 1) or 1)
+        if self.selected not in self.channels:
+            self.selected = 1
         self.peak_threshold = float(self.config.get("peak_threshold", 70.0))
         self.serial_worker = None
         self.detect_worker = None
@@ -421,8 +622,13 @@ class MainWindow(QMainWindow):
         self._rec_seconds = 0
         self._rec_clock = QTimer(self)
         self._rec_clock.timeout.connect(self._tick_rec_clock)
+        self.tiles = []            # Tile objects, in dashboard order
+        self.panels = {}           # pod id -> PodTile (only if on dashboard)
+        self.obd_tiles = {}        # OBD key -> ObdTile (only if on dashboard)
+        self._expanded = None      # Tile filling the dashboard, or None
 
         self._build_ui()
+        self._restore_tiles(self.config.get("tiles"))
         self._apply_config_to_ui()
         self._start_display_timer()
 
@@ -438,6 +644,8 @@ class MainWindow(QMainWindow):
     def _save_config(self):
         cfg = {
             "labels": {str(p): c.label for p, c in self.channels.items()},
+            "tiles": [{"type": t.kind, "key": t.key} for t in self.tiles],
+            "selected": self.selected,
             "port": self.port_combo.currentData(),
             "volume": self.audio.volume,
             "peak_threshold": self.peak_threshold,
@@ -459,14 +667,40 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(10, 10, 10, 6)
         root.setSpacing(8)
 
-        # ---- top bar
-        bar = QHBoxLayout()
+        # ---- branded header
+        head = QHBoxLayout()
+        logo = load_logo_pixmap()
+        if logo is not None:
+            badge = QLabel()
+            badge.setPixmap(logo.scaledToHeight(
+                46, Qt.TransformationMode.SmoothTransformation))
+            badge.setStyleSheet(
+                "background: #ffffff; border-radius: 8px; padding: 3px 6px;")
+            head.addWidget(badge)
+        title_box = QVBoxLayout()
+        title_box.setContentsMargins(0, 0, 0, 0)
+        title_box.setSpacing(0)
         title = QLabel("WIRELESS STETHOSCOPE")
         title.setStyleSheet(
             "font-size: 17px; font-weight: bold; color: #e8eaed;")
-        bar.addWidget(title)
-        bar.addStretch(1)
+        title_box.addWidget(title)
+        sub = QLabel("REVOLUTION REMAPS  •  4-channel wireless diagnostics")
+        sub.setStyleSheet(
+            f"font-size: 11px; font-weight: bold; color: {BRAND_BLUE};")
+        title_box.addWidget(sub)
+        head.addLayout(title_box)
+        head.addStretch(1)
+        self.obd_pill = QLabel("No OBD")
+        self.obd_pill.setStyleSheet(
+            "background: #2a2f38; color: #9aa3ad; border-radius: 10px; "
+            "padding: 4px 12px; font-weight: bold;")
+        self.obd_pill.setToolTip(
+            "OBD link to the car's ELM327 dongle, via the bridge")
+        head.addWidget(self.obd_pill)
+        root.addLayout(head)
 
+        # ---- controls bar
+        bar = QHBoxLayout()
         bar.addWidget(QLabel("Bridge port:"))
         self.port_combo = QComboBox()
         self.port_combo.setMinimumWidth(190)
@@ -480,8 +714,15 @@ class MainWindow(QMainWindow):
         self.detect_btn.clicked.connect(self._detect_bridge)
         bar.addWidget(self.detect_btn)
         self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setObjectName("primaryBtn")
         self.connect_btn.clicked.connect(self._toggle_connection)
         bar.addWidget(self.connect_btn)
+        self.add_panel_btn = QPushButton("+ Add panel")
+        self.add_panel_btn.setToolTip(
+            "Add a pod channel or an OBD gauge to the dashboard "
+            f"(max {MAX_TILES} panels)")
+        self.add_panel_btn.clicked.connect(self._show_add_panel_menu)
+        bar.addWidget(self.add_panel_btn)
 
         bar.addWidget(QLabel("Volume:"))
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -505,22 +746,23 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.threshold_label)
 
         self.record_btn = QPushButton("●  Record")
+        self.record_btn.setObjectName("recordBtn")
         self.record_btn.setCheckable(True)
         self.record_btn.clicked.connect(self._toggle_recording)
         bar.addWidget(self.record_btn)
         root.addLayout(bar)
 
-        # ---- channel panels
-        row = QHBoxLayout()
-        self.panels = {}
-        for pod in range(1, 5):
-            panel = ChannelPanel(pod, CHANNEL_COLORS[pod])
-            panel.selected.connect(self._select_channel)
-            panel.label_changed.connect(self._on_label_changed)
-            panel.set_label(self.channels[pod].label)
-            self.panels[pod] = panel
-            row.addWidget(panel, 1)
-        root.addLayout(row, 1)
+        # ---- dashboard tile grid
+        self.dashboard = QWidget()
+        self.dashboard_grid = QGridLayout(self.dashboard)
+        self.dashboard_grid.setContentsMargins(0, 0, 0, 0)
+        self.dashboard_grid.setSpacing(8)
+        self.empty_note = QLabel(
+            "No panels on the dashboard — use '+ Add panel' to add a "
+            "pod channel or an OBD gauge.")
+        self.empty_note.setStyleSheet("color: #9aa3ad;")
+        self.empty_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(self.dashboard, 1)
 
         # ---- bottom: waveform + peak events
         bottom = QHBoxLayout()
@@ -545,7 +787,8 @@ class MainWindow(QMainWindow):
         self.event_list = QListWidget()
         self.event_list.setToolTip(
             "Peak events, newest first. Times are wall-clock; "
-            "the (rec +MM:SS) offset is where to find the peak in the WAV.")
+            "the (rec +MM:SS) offset is where to find the peak in the WAV. "
+            "OBD values are the revs / temp / speed at that moment.")
         events_layout.addWidget(self.event_list, 1)
         self.rec_info = QLabel("Not recording")
         self.rec_info.setStyleSheet("color: #9aa3ad;")
@@ -558,13 +801,15 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
         self.status_bridge = QLabel("Not connected")
         self.status_stats = QLabel("")
+        self.status_obd = QLabel("")
         self.status_audio = QLabel("")
         self.status_bar.addWidget(self.status_bridge, 1)
         self.status_bar.addWidget(self.status_stats, 2)
+        self.status_bar.addWidget(self.status_obd, 1)
         self.status_bar.addWidget(self.status_audio, 1)
 
         self._refresh_ports()
-        self._select_channel(1)
+        self._select_channel(self.selected)
 
     def _apply_config_to_ui(self):
         saved_port = self.config.get("port")
@@ -584,6 +829,150 @@ class MainWindow(QMainWindow):
         self._display_timer.timeout.connect(self._update_displays)
         self._display_timer.start(66)  # ~15 updates per second
         self._wave_tick = 0
+
+    # ------------------------------------------------------------ tiles
+    def _valid_tile_spec(self, spec):
+        """Clean a saved tile list: known kinds/keys, no duplicates, max 6."""
+        out = []
+        seen = set()
+        for item in spec or []:
+            if not isinstance(item, dict):
+                continue
+            kind, key = item.get("type"), item.get("key")
+            if kind == "pod":
+                try:
+                    key = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if key not in (1, 2, 3, 4):
+                    continue
+            elif kind == "obd":
+                if key not in OBD_DEFS:
+                    continue
+            else:
+                continue
+            if (kind, key) in seen:
+                continue
+            seen.add((kind, key))
+            out.append({"type": kind, "key": key})
+            if len(out) >= MAX_TILES:
+                break
+        return out or list(DEFAULT_TILES)
+
+    def _make_tile(self, kind: str, key):
+        if kind == "pod":
+            tile = PodTile(key, CHANNEL_COLORS[key],
+                           self.channels[key].label)
+            tile.selected.connect(self._select_channel)
+            tile.label_changed.connect(self._on_label_changed)
+            self.panels[key] = tile
+        else:
+            tile = ObdTile(key)
+            self.obd_tiles[key] = tile
+        tile.close_requested.connect(self._on_tile_close)
+        tile.expand_requested.connect(self._on_tile_expand)
+        return tile
+
+    def _restore_tiles(self, spec):
+        for item in self._valid_tile_spec(spec):
+            self.tiles.append(self._make_tile(item["type"], item["key"]))
+        self._rebuild_grid()
+
+    def _rebuild_grid(self):
+        while self.dashboard_grid.count():
+            item = self.dashboard_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(self.dashboard)
+                widget.hide()
+        self.empty_note.setParent(self.dashboard)
+        self.empty_note.hide()
+        if not self.tiles:
+            self.dashboard_grid.addWidget(self.empty_note, 0, 0)
+            self.empty_note.show()
+            return
+        if self._expanded is not None and self._expanded in self.tiles:
+            self._expanded.setParent(self.dashboard)
+            self.dashboard_grid.addWidget(self._expanded, 0, 0, 3, 2)
+            self._expanded.setVisible(True)
+            self._expanded.set_expanded(True)
+            return
+        self._expanded = None
+        for index, tile in enumerate(self.tiles):
+            tile.setParent(self.dashboard)
+            tile.set_expanded(False)
+            tile.setVisible(True)
+            self.dashboard_grid.addWidget(tile, index // 2, index % 2)
+
+    def _tile_present(self, kind: str, key) -> bool:
+        return any(t.kind == kind and t.key == key for t in self.tiles)
+
+    def add_tile(self, kind: str, key):
+        """Add a tile; returns the tile, or None if it cannot be added
+        (already present, or the dashboard is full at 6)."""
+        if self._tile_present(kind, key):
+            return None
+        if len(self.tiles) >= MAX_TILES:
+            self.status_bar.showMessage(
+                f"Dashboard full — close a panel to add another "
+                f"({MAX_TILES} max)", 4000)
+            return None
+        tile = self._make_tile(kind, key)
+        self.tiles.append(tile)
+        self._rebuild_grid()
+        self._schedule_save()
+        return tile
+
+    def remove_tile(self, tile):
+        if tile not in self.tiles:
+            return
+        if self._expanded is tile:
+            self._expanded = None
+        self.tiles.remove(tile)
+        if tile.kind == "pod":
+            self.panels.pop(tile.key, None)
+        else:
+            self.obd_tiles.pop(tile.key, None)
+        tile.setParent(None)
+        tile.deleteLater()
+        self._rebuild_grid()
+        self._schedule_save()
+
+    def toggle_expand(self, tile):
+        if self._expanded is tile:
+            self._expanded = None
+        else:
+            self._expanded = tile
+        self._rebuild_grid()
+
+    def _on_tile_close(self, tile):
+        self.remove_tile(tile)
+
+    def _on_tile_expand(self, tile):
+        self.toggle_expand(tile)
+
+    def _show_add_panel_menu(self):
+        if len(self.tiles) >= MAX_TILES:
+            self.status_bar.showMessage(
+                f"Dashboard full — close a panel to add another "
+                f"({MAX_TILES} max)", 4000)
+            return
+        menu = QMenu(self)
+        pod_menu = menu.addMenu("Pod channel")
+        for pod in range(1, 5):
+            action = pod_menu.addAction(
+                f"{self.channels[pod].label} (CH{pod})")
+            action.setEnabled(not self._tile_present("pod", pod))
+            action.triggered.connect(
+                lambda _checked=False, p=pod: self.add_tile("pod", p))
+        obd_menu = menu.addMenu("OBD gauge")
+        for key, (title, unit, _fmt, _color, _sp) in OBD_DEFS.items():
+            action = obd_menu.addAction(f"{title} ({unit})")
+            action.setEnabled(not self._tile_present("obd", key))
+            action.triggered.connect(
+                lambda _checked=False, k=key: self.add_tile("obd", k))
+        menu.exec(self.add_panel_btn.mapToGlobal(
+            self.add_panel_btn.rect().bottomLeft()))
 
     # ------------------------------------------------------------- serial
     def _refresh_ports(self):
@@ -643,6 +1032,8 @@ class MainWindow(QMainWindow):
             return
         self.serial_worker = SerialWorker(port)
         self.serial_worker.packet.connect(self._on_packet)
+        self.serial_worker.obd.connect(self._on_obd)
+        self.serial_worker.obd_status.connect(self._on_obd_status)
         self.serial_worker.status.connect(self._on_serial_status)
         self.serial_worker.disconnected.connect(self._on_disconnected)
         self.serial_worker.start()
@@ -682,6 +1073,15 @@ class MainWindow(QMainWindow):
             self.audio.feed(payload)
         self._peak_update(pod, peak, now)
 
+    def _on_obd(self, values: dict, when: float):
+        self.obd_state.update(values, when)
+        if self.recorder.active:
+            self.recorder.write_obd(values, when)
+
+    def _on_obd_status(self, status: str):
+        self.obd_state.set_status(status, time.time())
+        self._update_obd_pill()
+
     def _peak_update(self, pod: int, peak_pct: float, now: float):
         """One log entry per burst: a burst starts when the level crosses
         above the threshold and ends after 0.2 s back below it."""
@@ -708,10 +1108,24 @@ class MainWindow(QMainWindow):
                                          ch.episode_max_time)
                     ch.last_event_time = now
 
+    def _obd_suffix(self, when: float) -> str:
+        """OBD values at the moment of a peak, e.g.
+        '@ 2,400 rpm, 92°C, 62 mph' — empty string when no fresh data."""
+        snap = self.obd_state.snapshot(when)
+        parts = []
+        if "rpm" in snap:
+            parts.append(f"{snap['rpm']:,.0f} rpm")
+        if "coolant" in snap:
+            parts.append(f"{snap['coolant']:.0f}°C")
+        if "speed" in snap:
+            parts.append(f"{snap['speed'] * KMH_TO_MPH:.0f} mph")
+        return (" @ " + ", ".join(parts)) if parts else ""
+
     def _log_peak_event(self, pod: int, peak_pct: float, when: float):
         label = self.channels[pod].label
         stamp = datetime.fromtimestamp(when).strftime("%H:%M:%S")
-        text = f"{stamp} — CH{pod} ({label}) peak {peak_pct:.0f}%"
+        text = (f"{stamp} — CH{pod} ({label}) peak {peak_pct:.0f}%"
+                + self._obd_suffix(when))
         if self.recorder.active:
             offset = int(when - self.recorder.start_time)
             text += f"  (rec +{offset // 60:02d}:{offset % 60:02d})"
@@ -724,11 +1138,32 @@ class MainWindow(QMainWindow):
         ch.markers = ch.markers[-30:]
 
     # ------------------------------------------------------------ display
+    def _update_obd_pill(self):
+        now = time.time()
+        if self.obd_state.connected(now):
+            text, style = ("OBD connected",
+                           "background: #0d3b1e; color: #3ddc84;")
+        elif self.obd_state.status in ("SEARCHING", "CONNECTED"):
+            text, style = ("OBD searching…",
+                           "background: #5a3b00; color: #ffb020;")
+        elif self.obd_state.status == "ERROR":
+            text, style = ("OBD error",
+                           "background: #4a1116; color: #ff6b81;")
+        else:
+            text, style = ("No OBD",
+                           "background: #2a2f38; color: #9aa3ad;")
+        self.obd_pill.setText(text)
+        self.obd_pill.setStyleSheet(
+            style + " border-radius: 10px; padding: 4px 12px; "
+            "font-weight: bold;")
+
     def _update_displays(self):
         now = time.time()
         freqs = np.fft.rfftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE)
         for pod, ch in self.channels.items():
-            panel = self.panels[pod]
+            panel = self.panels.get(pod)
+            if panel is None:
+                continue
             panel.level.setValue(int(min(100.0, ch.level_peak)))
             age = now - ch.last_packet_time if ch.last_packet_time else 999
             if ch.packets_total == 0:
@@ -752,6 +1187,16 @@ class MainWindow(QMainWindow):
                     idx = int(np.argmax(np.where(audible, spec, 0)))
                     peak_hz = float(freqs[idx])
                 panel.update_spectrum(freqs, mag_db, peak_hz)
+        for key, tile in self.obd_tiles.items():
+            _title, _unit, _fmt, _color, is_speed = OBD_DEFS[key]
+            value = self.obd_state.values.get(key)
+            fresh = self.obd_state.fresh(key, now)
+            age = (now - self.obd_state.updated_at[key]
+                   if key in self.obd_state.updated_at else 999)
+            if value is not None and is_speed:
+                value = value * KMH_TO_MPH
+            tile.set_reading(value, fresh, age)
+        self._update_obd_pill()
         self._wave_tick += 1
         if self._wave_tick % 2 == 0:  # waveform at ~7-8 Hz is plenty
             ch = self.channels[self.selected]
@@ -761,11 +1206,25 @@ class MainWindow(QMainWindow):
             self.waveform.update_trace(samples, list(ch.markers))
         if self.serial_worker is None:
             self.status_stats.setText("")
+            self.status_obd.setText("")
         else:
             parts = []
             for pod, ch in self.channels.items():
                 parts.append(f"CH{pod} {ch.packets_per_second(now)} pkt/s")
             self.status_stats.setText("  •  ".join(parts))
+            snap = self.obd_state.snapshot(now)
+            if snap:
+                obd_parts = []
+                if "rpm" in snap:
+                    obd_parts.append(f"{snap['rpm']:,.0f} rpm")
+                if "speed" in snap:
+                    obd_parts.append(
+                        f"{snap['speed'] * KMH_TO_MPH:.0f} mph")
+                if "coolant" in snap:
+                    obd_parts.append(f"{snap['coolant']:.0f}°C")
+                self.status_obd.setText("OBD: " + "  •  ".join(obd_parts))
+            else:
+                self.status_obd.setText("")
 
     # ------------------------------------------------------------- ui slots
     def _select_channel(self, pod: int):
@@ -774,6 +1233,7 @@ class MainWindow(QMainWindow):
             panel.set_selected(p == pod)
         self.wave_title.setText(
             f"Waveform — CH{pod} ({self.channels[pod].label})")
+        self._schedule_save()
 
     def _on_label_changed(self, pod: int, text: str):
         self.channels[pod].label = text or DEFAULT_LABELS[pod]
@@ -834,28 +1294,7 @@ def main():
     pg.setConfigOption("foreground", "#9aa3ad")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    app.setStyleSheet("""
-        QWidget { background: #14161a; color: #e8eaed;
-                  font-family: "Segoe UI", sans-serif; font-size: 13px; }
-        QFrame#channelPanel, QFrame#waveBox, QFrame#eventsBox {
-            border: 1px solid #2c313a; border-radius: 8px;
-            background: #1d2127; }
-        QPushButton { background: #2a2f38; border: 1px solid #3a4048;
-                      border-radius: 6px; padding: 6px 12px; }
-        QPushButton:hover { background: #343a45; }
-        QPushButton:checked { background: #e5484d; border-color: #e5484d; }
-        QPushButton:disabled { color: #6a7078; }
-        QComboBox, QLineEdit { background: #12141a; border: 1px solid #3a4048;
-                               border-radius: 6px; padding: 4px 8px; }
-        QLineEdit#channelLabel { font-weight: bold; }
-        QListWidget { background: #12141a; border: 1px solid #2c313a;
-                      border-radius: 6px; }
-        QStatusBar { color: #9aa3ad; }
-        QSlider::groove:horizontal { background: #2c313a; height: 6px;
-                                     border-radius: 3px; }
-        QSlider::handle:horizontal { background: #f5a524; width: 14px;
-                                     border-radius: 7px; margin: -4px 0; }
-    """)
+    app.setStyleSheet(APP_STYLESHEET)
     win = MainWindow()
     win.show()
     sys.exit(app.exec())
