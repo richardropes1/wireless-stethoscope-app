@@ -115,3 +115,5 @@ class ChannelState:
         arr = np.fromiter(self.samples, dtype=np.float32,
                           count=len(self.samples))
         return arr[-count:] if len(arr) > count else arr
+
+
