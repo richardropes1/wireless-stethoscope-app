@@ -6,6 +6,7 @@ Run:  python tests/test_protocol.py
 import os
 import sys
 import tempfile
+import time
 import wave
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
@@ -74,11 +75,13 @@ def test_channel_state_dropouts_and_levels():
     ch.add_packet(0, bytes([128] * 200), now)
     ch.add_packet(1, bytes([255] * 200), now + 0.01)  # full scale
     assert ch.level_peak == 100.0, ch.level_peak
-    ch.add_packet(4, bytes([128] * 200), now + 0.02)  # seq 2,3 missing
+    ch.add_packet(2, bytes([0] * 200), now + 0.015)  # low rail: -128/127
+    assert ch.level_peak == 100.0, ch.level_peak  # clamped, not 100.8%
+    ch.add_packet(5, bytes([128] * 200), now + 0.02)  # seq 3,4 missing
     assert ch.dropouts == 2, ch.dropouts
-    assert ch.packets_per_second(now + 0.02) == 3
-    assert ch.packets_total == 3
-    assert len(ch.samples) == 600
+    assert ch.packets_per_second(now + 0.02) == 4
+    assert ch.packets_total == 4
+    assert len(ch.samples) == 800
     print("ok: dropout counting, levels, packet rate")
 
 
@@ -116,6 +119,139 @@ def test_recorder_wav_files():
         print("ok: recorder writes WAVs, drops empty channels, logs events")
 
 
+def test_obd_line_parsing():
+    from protocol import parse_obd_line
+    # Full line, all nine keys (raw ELM327 units).
+    values = parse_obd_line(
+        "#OBD RPM=2400 SPD=62 CLT=92 IAT=21 TPS=34 LOAD=45 FP=380 MAP=98 MAF=12.3")
+    assert values == {"rpm": 2400.0, "speed": 62.0, "coolant": 92.0,
+                      "intake": 21.0, "throttle": 34.0, "load": 45.0,
+                      "fuel_pressure": 380.0, "manifold_pressure": 98.0,
+                      "maf": 12.3}, values
+    # Partial line: only the keys it carries.
+    assert parse_obd_line("#OBD RPM=1800 SPD=40") == {
+        "rpm": 1800.0, "speed": 40.0}
+    # Unknown keys and malformed values are ignored, not fatal.
+    assert parse_obd_line("#OBD RPM=abc FOO=12 CLT=90") == {"coolant": 90.0}
+    # Not an OBD line at all.
+    assert parse_obd_line("BRIDGE READY") is None
+    assert parse_obd_line("#OBDSTAT CONNECTED") is None
+    assert parse_obd_line("#OBD") is None
+    assert parse_obd_line("#OBD ") is None
+    print("ok: OBD line parsing (full, partial, unknown keys)")
+
+
+def test_obd_status_lines():
+    from protocol import parse_obd_status
+    assert parse_obd_status("#OBDSTAT SEARCHING") == "SEARCHING"
+    assert parse_obd_status("#OBDSTAT CONNECTED") == "CONNECTED"
+    assert parse_obd_status("#OBDSTAT NO_DONGLE") == "NO_DONGLE"
+    assert parse_obd_status("#OBDSTAT ERROR") == "ERROR"
+    assert parse_obd_status("#OBDSTAT BOGUS") is None
+    assert parse_obd_status("#OBD RPM=2400") is None
+    assert parse_obd_status("BRIDGE READY") is None
+    print("ok: OBD status parsing")
+
+
+def test_obd_lines_between_frames():
+    from protocol import parse_obd_line, parse_obd_status
+    p = FrameParser()
+    stream = (make_frame(1, 0) + b"#OBD RPM=2400 SPD=62 CLT=92\r\n"
+              + make_frame(2, 0) + b"#OBDSTAT CONNECTED\r\n"
+              + make_frame(1, 1))
+    pkts = p.feed(stream)
+    assert [k[0] for k in pkts] == [1, 2, 1], pkts
+    lines = p.take_lines()
+    assert lines == ["#OBD RPM=2400 SPD=62 CLT=92",
+                     "#OBDSTAT CONNECTED"], lines
+    assert parse_obd_line(lines[0])["rpm"] == 2400.0
+    assert parse_obd_status(lines[1]) == "CONNECTED"
+    assert p.take_lines() == []
+    # A line split across two feeds still arrives whole. (The parser only
+    # flushes a line's newline when the next bytes arrive — in practice
+    # the next audio frame, 12.5 ms later — so feed a frame after it.)
+    p.feed(b"#OBD RPM=21")
+    assert p.take_lines() == []
+    pkts = p.feed(b"00 SPD=55\r\n" + make_frame(1, 2))
+    assert pkts and pkts[0][0] == 1, pkts
+    assert p.take_lines() == ["#OBD RPM=2100 SPD=55"]
+    print("ok: OBD lines interleaved with audio frames, split lines")
+
+
+def test_obd_state_snapshot():
+    from protocol import ObdState
+    s = ObdState()
+    assert s.snapshot(1000.0) == {}
+    assert not s.connected(1000.0)
+    s.update({"rpm": 2400, "coolant": 92, "speed": 62}, 1000.0)
+    s.set_status("CONNECTED", 1000.0)
+    snap = s.snapshot(1001.0)
+    assert snap == {"rpm": 2400, "coolant": 92, "speed": 62}, snap
+    assert s.connected(1001.0)
+    # Partial update keeps the other keys fresh.
+    s.update({"rpm": 1800}, 1002.0)
+    snap = s.snapshot(1002.0)
+    assert snap["rpm"] == 1800 and snap["coolant"] == 92
+    # Readings older than 5 s drop out of the snapshot.
+    assert s.snapshot(1008.0) == {}
+    assert not s.connected(1008.0)
+    # Status is tracked even with no readings.
+    assert s.status == "CONNECTED"
+    s.set_status("NO_DONGLE", 1009.0)
+    assert s.status == "NO_DONGLE"
+    # Fresh data alone counts as connected — the bridge only sends
+    # #OBDSTAT on a transition, so an app that connects after the
+    # dongle did never sees the CONNECTED line.
+    s2 = ObdState()
+    s2.update({"rpm": 2000}, 2000.0)
+    assert s2.status == "unknown"
+    assert s2.connected(2001.0)
+    print("ok: ObdState snapshot, freshness expiry, status")
+
+
+def test_parse_pid_reply():
+    from protocol import parse_pid_reply
+    assert parse_pid_reply("41 0C 25 80", 0x0C) == 2400.0
+    assert parse_pid_reply("41 0D 3E", 0x0D) == 62.0
+    assert parse_pid_reply("41 05 84", 0x05) == 92.0
+    assert parse_pid_reply("41 0F 3D", 0x0F) == 21.0
+    assert parse_pid_reply("41 0B 62", 0x0B) == 98.0
+    assert parse_pid_reply("41 10 04 CE", 0x10) == 12.3
+    assert abs(parse_pid_reply("41 11 59", 0x11) - 34.9) < 0.2
+    assert parse_pid_reply("NO DATA", 0x1F) is None
+    assert parse_pid_reply("?", 0x0C) is None
+    assert parse_pid_reply("41 0D 3E", 0x0C) is None  # wrong PID in reply
+    assert parse_pid_reply("41 0C 25", 0x0C) is None  # truncated
+    print("ok: Mode 01 reply parsing (mirrors firmware obdParse)")
+
+
+def test_recorder_obd_csv():
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Recorder(tmp)
+        session = rec.start({1: "FL hub", 2: "Alternator", 3: "Pod 3",
+                             4: "Pod 4"})
+        csv_path = os.path.join(session, "obd.csv")
+        assert os.path.isfile(csv_path)
+        t0 = time.time()
+        rec.write_obd({"rpm": 2400, "speed": 62, "coolant": 92, "intake": 21,
+                       "throttle": 34, "load": 45, "fuel_pressure": 380,
+                       "manifold_pressure": 98, "maf": 12.3}, t0)
+        rec.write_obd({"rpm": 2500, "speed": 65}, t0 + 1.0)
+        rec.write(1, bytes([200] * 200))
+        rec.stop()
+        with open(csv_path) as fh:
+            rows = fh.read().strip().splitlines()
+        assert rows[0] == ("wall_time,elapsed_s,rpm,speed_kmh,coolant_c,"
+                           "intake_c,throttle_pct,load_pct,"
+                           "fuel_pressure_kpa,manifold_kpa,maf_gps"), rows[0]
+        assert len(rows) == 3, rows
+        assert "2400,62,92,21,34,45,380,98,12.3" in rows[1], rows[1]
+        assert rows[1].split(",")[1] == "0.00", rows[1]  # elapsed clock
+        assert rows[2].split(",")[1] == "1.00", rows[2]
+        assert ",2500,65,,,,,,," in rows[2], rows[2]  # missing keys blank
+        print("ok: recorder writes OBD CSV alongside WAVs")
+
+
 if __name__ == "__main__":
     test_parser_single_frame()
     test_parser_garbage_and_ready_line()
@@ -124,4 +260,10 @@ if __name__ == "__main__":
     test_parser_false_magic_in_payload()
     test_channel_state_dropouts_and_levels()
     test_recorder_wav_files()
+    test_obd_line_parsing()
+    test_obd_status_lines()
+    test_obd_lines_between_frames()
+    test_obd_state_snapshot()
+    test_parse_pid_reply()
+    test_recorder_obd_csv()
     print("ALL PROTOCOL/RECORDER TESTS PASSED")
